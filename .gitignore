@@ -1,0 +1,16 @@
+# Rahasia & API Keys (WAJIB)
+.env
+.env.*
+!.env.example
+
+# Virtual Environment & Cache Python
+venv/
+__pycache__/
+*.py[cod]
+
+# Folder IDE / AI Tools lokal
+.qodo/
+
+# Hasil generate mockup lokal (opsional, agar repo ringan)
+storage/mockups/*
+!storage/mockups/.gitkeep

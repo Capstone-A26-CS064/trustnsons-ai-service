@@ -1,0 +1,9 @@
+# Python 3.14: gunakan versi terbaru yang punya wheel 3.14 (Pillow >= 12, pydantic >= 2.12)
+fastapi>=0.121
+uvicorn[standard]>=0.38
+python-multipart>=0.0.20
+pydantic>=2.12
+pillow>=12.0
+httpx>=0.28
+python-dotenv>=1.1
+gradio_client>=2.0  # memanggil Hugging Face Space (ZeroGPU) (pure-Python)
