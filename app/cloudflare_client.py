@@ -43,7 +43,10 @@ class CloudflareImageGenerator:
         self._max_px = max_input_px
         self._transport = transport
 
-    async def generate(self, prompt: str, images: list[bytes]) -> bytes:
+    last_seed: int | None = None  # FLUX.2 klein di Workers AI tidak mendokumentasikan seed
+
+    async def generate(self, prompt: str, images: list[bytes], seed: int | None = None) -> bytes:
+        # seed diabaikan: parameter ini tidak ada di skema model Cloudflare
         # FLUX.2 klein: multipart, field input_image_0..3 (maks 4 gambar referensi)
         files = {
             f"input_image_{i}": (f"ref{i}.jpg", _shrink(img, self._max_px), "image/jpeg")

@@ -24,6 +24,21 @@ class Settings:
     # sisi kanvas reference sheet; Space mengubah sisi terpanjang ke 1024 px
     hf_max_input_px: int = _int("HF_MAX_INPUT_PX", 1024)
     hf_timeout_s: int = _int("HF_TIMEOUT_S", 300)  # termasuk antre di ZeroGPU
+    # false (default) = hanya foto utama yang dikirim ke Space. true = foto utama + close-up
+    # digabung jadi reference sheet (risiko: close-up disalin sebagai tempelan baru di baju).
+    hf_use_sheet: bool = os.getenv("HF_USE_SHEET", "false").strip().lower() in ("1", "true", "yes")
+    # Seed default tetap -> hasil konsisten & bisa diulang. -1 = selalu acak.
+    # force=true tanpa seed = seed acak (agar "buat ulang" memberi variasi baru).
+    hf_seed: int = _int("HF_SEED", 42)
+    # LoRA Fast didistilasi untuk guidance 1.0 dan 4 langkah; ubah hanya bila perlu.
+    hf_guidance: float = float(os.getenv("HF_GUIDANCE", "1.0"))
+    hf_steps: int = _int("HF_STEPS", 4)
+
+    # Pascaproses katalog (semua penyedia): latar putih murni, baju di tengah, ukuran seragam
+    catalog_postprocess: bool = os.getenv("CATALOG_POSTPROCESS", "true").strip().lower() in ("1", "true", "yes")
+    catalog_fill_w: float = float(os.getenv("CATALOG_FILL_W", "0.94"))  # lebar baju / lebar frame
+    catalog_fill_h: float = float(os.getenv("CATALOG_FILL_H", "0.90"))  # tinggi maksimal
+    catalog_output_px: int = _int("CATALOG_OUTPUT_PX", 1024)
 
     # Cloudflare Workers AI
     cf_account_id: str = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
@@ -51,7 +66,7 @@ class Settings:
         """Nama model untuk penyedia tertentu (masuk cache key dan respons)."""
         if provider == "cloudflare":
             return self.cf_model
-        return f"{self.hf_space}:{self.hf_lora}"
+        return f"{self.hf_space}:{self.hf_lora}:cfg{self.hf_guidance}:s{self.hf_steps}"
 
     def daily_limit(self, provider: str) -> int:
         return self.max_daily_cf if provider == "cloudflare" else self.max_daily_hf
