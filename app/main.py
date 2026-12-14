@@ -10,26 +10,83 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from fastapi.responses import FileResponse
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import Settings, get_settings
 from .cloudflare_client import CloudflareImageGenerator
 from .errors import GenerationError
+from .gemini_client import GeminiTextClient
 from .huggingface_client import HuggingFaceImageGenerator
 from .postprocess import normalize_catalog, to_rgb_white
 from .prompts import PROMPT_VERSION, build_prompt, layout_for
+from .sales import (
+    OUTPUT_SCHEMA,
+    SUMMARY_PROMPT_VERSION,
+    SalesSummaryRequest,
+    SalesSummaryResponse,
+    build_summary_prompt,
+    compute_stats,
+    facts_for_prompt,
+    parse_model_json,
+    template_summary,
+)
+from . import size_recommender
+from .size_recommender import SizeInputError, SizeModelUnavailable
 
 MIN_SIDE_PX = 512
 MIN_SIDE_CLOSEUP_PX = 128
 MAX_SIDE_PX = 2048
 ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 
-app = FastAPI(title="Trust & Sons - AI Service (Mockup)")
 log = logging.getLogger("mockup.api")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    # muat model ukuran saat server start, supaya request pertama tidak lambat
+    status = size_recommender.model_status()
+    if not status["loaded"]:
+        log.error("model ukuran belum siap: %s", status.get("error"))
+    yield
+
+
+app = FastAPI(
+    title="Trust & Sons - AI Service",
+    description=(
+        "Layanan AI terpisah untuk backend Express: rekomendasi ukuran (model ML), mockup "
+        "katalog (Generative AI), dan ringkasan penjualan harian (Gemini). Semua endpoint /v1/* hanya bisa dipanggil dengan token layanan "
+        "(header `Authorization: Bearer <token>` atau `X-API-Key: <token>`)."
+    ),
+    version="1.1.0",
+    lifespan=lifespan,
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(_: Request, exc: RequestValidationError):
+    """Error 422 dibuat jadi satu kalimat di 'detail' (backend Express menampilkannya apa adanya)."""
+    pesan = []
+    for e in exc.errors():
+        loc = ".".join(str(x) for x in e.get("loc", []) if x not in ("body", "query", "path"))
+        tipe = e.get("type", "")
+        if tipe == "missing":
+            msg = "wajib diisi"
+        elif tipe in ("float_parsing", "float_type", "int_parsing", "int_type"):
+            msg = "harus berupa angka"
+        elif tipe == "literal_error":
+            msg = f"harus salah satu dari {e.get('ctx', {}).get('expected', '')}"
+        else:
+            msg = e.get("msg", "tidak valid")
+        pesan.append(f"{loc}: {msg}" if loc else msg)
+    return JSONResponse(status_code=422, content={"detail": "; ".join(pesan) or "Input tidak valid.", "errors": jsonable_encoder(exc.errors())})
 
 _budget_lock = asyncio.Lock()
 _budget: dict = {"day": date.today(), "counts": {}}  # hitungan per penyedia
@@ -37,17 +94,24 @@ _budget: dict = {"day": date.today(), "counts": {}}  # hitungan per penyedia
 
 # ---------- dependencies ----------
 bearer_scheme = HTTPBearer(auto_error=False)  # memunculkan tombol "Authorize" di /docs
+api_key_scheme = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 def require_admin(
     creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    api_key: str | None = Depends(api_key_scheme),
     settings: Settings = Depends(get_settings),
 ) -> None:
-    """Dipanggil server-to-server oleh backend Express setelah admin login."""
+    """Token layanan: hanya backend Express (server-to-server) yang memegangnya.
+
+    Diterima lewat `Authorization: Bearer <token>` atau `X-API-Key: <token>`.
+    Pengguna (admin/pelanggan) tidak pernah memanggil layanan ini langsung."""
     expected = settings.admin_token
-    token = creds.credentials if creds else ""
-    if not expected or not secrets.compare_digest(token.encode(), expected.encode()):
-        raise HTTPException(401, "Tidak berwenang.")
+    if not expected:
+        raise HTTPException(503, "ADMIN_SERVICE_TOKEN belum diatur di server AI.")
+    token = (creds.credentials if creds else "") or (api_key or "")
+    if not token or not secrets.compare_digest(token.encode(), expected.encode()):
+        raise HTTPException(401, "Tidak berwenang: token layanan AI salah atau tidak dikirim.")
 
 
 def build_generator(provider: str, settings: Settings):
@@ -148,10 +212,84 @@ async def _refund_budget(provider: str) -> None:
             _budget["counts"][provider] -= 1
 
 
+class SizeRecommendationRequest(BaseModel):
+    """Isi lebar_dada_cm + panjang_baju_cm (disarankan), ATAU tinggi_cm + berat_kg."""
+
+    model_config = ConfigDict(json_schema_extra={"examples": [
+        {"lebar_dada_cm": 55, "panjang_baju_cm": 67, "tinggi_cm": 170, "berat_kg": 65, "fit_preference": "regular"},
+        {"tinggi_cm": 170, "berat_kg": 65, "fit_preference": "regular"},
+    ]})
+
+    lebar_dada_cm: float | None = Field(None, description="Lebar dada kemeja acuan (ketiak ke ketiak), cm. Rentang 35-75")
+    panjang_baju_cm: float | None = Field(None, description="Panjang kemeja acuan, cm. Rentang 50-90")
+    tinggi_cm: float | None = Field(None, description="Tinggi badan, cm. Rentang 140-210")
+    berat_kg: float | None = Field(None, description="Berat badan, kg. Rentang 35-150")
+    fit_preference: Literal["slim", "regular", "loose"] = Field("regular", description="Preferensi potongan")
+
+    @field_validator("fit_preference", mode="before")
+    @classmethod
+    def _lower(cls, v):
+        return v.strip().lower() if isinstance(v, str) else v
+
+
+class SizeChartRow(BaseModel):
+    ukuran: str
+    lebar_dada_cm: float
+    panjang_cm: float
+
+
+class SizeRecommendationResponse(BaseModel):
+    tersedia: bool
+    mode: Literal["satu_ukuran", "dua_ukuran", "tidak_tersedia"]
+    metode: Literal["ukuran_baju", "ukuran_badan"]
+    ukuran_utama: str | None
+    keyakinan: float | None
+    ukuran_kedua: str | None
+    rentang_ukuran: list[str]
+    keyakinan_rentang: float | None = None
+    fit_preference: str
+    sumber: str
+    pesan: str | None = None
+    catatan: str | None = None
+    arah: str | None = None
+    size_chart: list[SizeChartRow]
+
+
 # ---------- routes ----------
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    """Tanpa token. Dipakai backend/hosting untuk cek server hidup dan model siap."""
+    return {"status": "ok", "size_model": size_recommender.model_status()}
+
+
+@app.post(
+    "/v1/size-recommendation",
+    response_model=SizeRecommendationResponse,
+    response_model_exclude_none=True,
+    dependencies=[Depends(require_admin)],
+)
+def size_recommendation(req: SizeRecommendationRequest):
+    """Rekomendasi ukuran S-XL Fortis Waffle Shirt.
+
+    - **Metode ukuran_baju** (disarankan): pelanggan mengukur kemeja yang pas di badannya
+      (lebar dada & panjang). Tinggi & berat opsional sebagai data tambahan.
+    - **Metode ukuran_badan**: hanya tinggi & berat badan (akurasi lebih rendah, ~52%).
+
+    `mode`: `satu_ukuran` bila model yakin, `dua_ukuran` bila ragu (tampilkan `rentang_ukuran`),
+    `tidak_tersedia` bila perkiraan di atas XL."""
+    try:
+        return size_recommender.recommend(
+            lebar_dada_cm=req.lebar_dada_cm,
+            panjang_baju_cm=req.panjang_baju_cm,
+            tinggi_cm=req.tinggi_cm,
+            berat_kg=req.berat_kg,
+            fit_preference=req.fit_preference,
+        )
+    except SizeInputError as e:
+        raise HTTPException(422, str(e))
+    except SizeModelUnavailable as e:
+        size_recommender.load_artifacts.cache_clear()
+        raise HTTPException(503, str(e))
 
 
 @app.get("/v1/providers", dependencies=[Depends(require_admin)])
@@ -301,6 +439,47 @@ async def create_mockup(
     )
     cache_meta.write_text(json.dumps(result))
     return MockupResponse(**result, cached=False)
+
+
+@app.post("/v1/sales-summary", response_model=SalesSummaryResponse, dependencies=[Depends(require_admin)])
+async def sales_summary(req: SalesSummaryRequest, settings: Settings = Depends(get_settings)):
+    """Ringkasan penjualan harian (Gemini API). Dipanggil backend Express dengan transaksi hari itu.
+
+    Angka dihitung di server; Gemini hanya menulis narasinya. Bila Gemini gagal, tetap
+    200 dengan ringkasan template, ai_generated=false, dan alasan di 'note'."""
+    day = req.date or date.today()
+    stats = compute_stats(req)
+
+    if not req.transactions:
+        return SalesSummaryResponse(
+            date=day, ai_generated=False, model=None, prompt_version=SUMMARY_PROMPT_VERSION,
+            stats=stats, note="Tidak ada transaksi, ringkasan dibuat tanpa AI.",
+            **template_summary(req, stats),
+        )
+
+    note = None
+    try:
+        client = GeminiTextClient(settings.gemini_api_key, settings.gemini_model, settings.gemini_timeout_s)
+        prompt = build_summary_prompt(facts_for_prompt(req, day, stats))
+        text = await client.generate_json(prompt, OUTPUT_SCHEMA)
+        content = parse_model_json(text)
+        return SalesSummaryResponse(
+            date=day, ai_generated=True, model=settings.gemini_model,
+            prompt_version=SUMMARY_PROMPT_VERSION, stats=stats, **content,
+        )
+    except GenerationError as e:
+        note = str(e)
+    except ValueError as e:  # jawaban model tidak bisa diurai
+        log.warning("jawaban Gemini tidak valid: %s", e)
+        note = "Jawaban AI tidak bisa dibaca, ringkasan dibuat tanpa AI."
+    except Exception as e:  # noqa: BLE001
+        log.exception("ringkasan Gemini gagal tak terduga")
+        note = f"Error tak terduga di Gemini ({type(e).__name__}), ringkasan dibuat tanpa AI."
+
+    return SalesSummaryResponse(
+        date=day, ai_generated=False, model=None, prompt_version=SUMMARY_PROMPT_VERSION,
+        stats=stats, note=note, **template_summary(req, stats),
+    )
 
 
 @app.get("/files/{name}")

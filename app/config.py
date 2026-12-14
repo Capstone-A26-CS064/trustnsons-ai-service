@@ -47,6 +47,11 @@ class Settings:
     # Catatan rilis Cloudflare: gambar input harus lebih kecil dari 512x512 (verifikasi di halaman model)
     cf_max_input_px: int = _int("CLOUDFLARE_MAX_INPUT_PX", 512)
 
+    # Gemini API (teks, free tier) untuk ringkasan penjualan harian
+    gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
+    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    gemini_timeout_s: int = _int("GEMINI_TIMEOUT_S", 30)
+
     admin_token: str = os.getenv("ADMIN_SERVICE_TOKEN", "")
     # Batas harian TERPISAH per penyedia, agar batas kecil HF tidak ikut membatasi Cloudflare.
     # HF: kuota ZeroGPU akun gratis hanya cukup untuk beberapa gambar per hari.
