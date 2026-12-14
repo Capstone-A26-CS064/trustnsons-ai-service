@@ -1,0 +1,47 @@
+"""Deploy layanan AI (FastAPI) ke Modal (serverless, tanpa Docker).
+
+Pemakaian (dari folder repo ini, venv aktif):
+    pip install modal
+    modal setup                      # login sekali
+    modal deploy modal_app.py
+
+Secret "trustnsons-ai" dibuat dulu di dashboard Modal (Secrets -> Create -> Custom),
+berisi isi .env (ADMIN_SERVICE_TOKEN, HF_TOKEN, GEMINI_API_KEY, CLOUDFLARE_*, dll.).
+
+URL hasil deploy: https://<workspace>--trustnsons-ai.modal.run
+"""
+from pathlib import Path
+
+import modal
+
+ROOT = Path(__file__).resolve().parent
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install_from_requirements(str(ROOT / "requirements.txt"))
+    .env({"STORAGE_DIR": "/data/storage", "PYTHONUNBUFFERED": "1"})
+    .add_local_dir(str(ROOT / "models"), remote_path="/root/models")
+    .add_local_python_source("app")
+)
+
+# Penyimpanan permanen untuk foto mockup (tidak hilang saat container mati)
+volume = modal.Volume.from_name("trustnsons-storage", create_if_missing=True)
+
+app = modal.App("trustnsons-ai", image=image)
+
+
+@app.function(
+    secrets=[modal.Secret.from_name("trustnsons-ai")],
+    volumes={"/data": volume},
+    cpu=0.5,
+    memory=1024,
+    timeout=600,
+    scaledown_window=120,     # container mati 2 menit setelah request terakhir (hemat kredit)
+    max_containers=1,
+)
+@modal.concurrent(max_inputs=20)
+@modal.asgi_app(label="trustnsons-ai")
+def fastapi_app():
+    from app.main import app as web_app
+
+    return web_app
