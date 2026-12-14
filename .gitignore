@@ -14,3 +14,5 @@ __pycache__/
 # Hasil generate mockup lokal (opsional, agar repo ringan)
 storage/mockups/*
 !storage/mockups/.gitkeep
+
+.ipynb_checkpoints/
