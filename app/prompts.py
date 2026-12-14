@@ -1,94 +1,76 @@
 """Prompt mockup katalog Trust & Sons.
 
-Gaya target (mengikuti contoh katalog tim): kemeja tampak depan, ghost mannequin
-(tanpa manekin/model), terpusat, latar studio putih polos, patch/logo tetap utuh.
+Gaya target (TNS_Essence/Forthis/Heritage front & back): flat-lay dari atas, rapi dan
+simetris, hampir memenuhi lebar frame persegi, latar putih murni tanpa bayangan.
 
-Dua mode referensi (layout):
-- "single"   : satu foto referensi.
+v7 - prompt dibuat PENDEK, gaya instruksi edit:
+- Model 4 langkah (LoRA Fast) tidak paham larangan; menyebut "patch/badge/label/tag",
+  meski diawali "no", justru membuat model MENGGAMBAR patch. Kata-kata itu dihapus total.
+- Nama produk tidak lagi masuk prompt (memancing model menulis teks acak); nama tetap
+  dipakai untuk cache key dan metadata.
+- Pembersihan latar/bayangan/posisi dikerjakan postprocess.py, bukan dibebankan ke prompt.
+
+Mode referensi (layout):
+- "single"   : satu foto referensi (default Hugging Face; close-up tidak dikirim).
 - "separate" : beberapa gambar terpisah (Cloudflare FLUX.2, mendukung multi-gambar).
-- "sheet"    : foto utama + close-up logo digabung jadi SATU gambar (Hugging Face,
-               API image-to-image hanya menerima satu gambar). Panel kiri = foto utama,
-               kolom kanan = close-up logo.
+- "sheet"    : foto utama + close-up dalam SATU kanvas (Hugging Face, hanya bila
+               HF_USE_SHEET=true; berisiko close-up disalin sebagai tempelan baru).
 
-Prompt ditulis dengan kalimat positif ("hanya baju yang ada di frame"). Pengecualian v5:
-model menambah label leher dan menempelkan close-up sebagai patch tambahan, jadi
-ada kalimat eksplisit bahwa close-up bukan patch baru dan bagian dalam kerah polos.
 PROMPT_VERSION ikut cache key: ubah angkanya setiap prompt diubah.
 """
 from typing import Literal
 
-PROMPT_VERSION = "v5"
+PROMPT_VERSION = "v7"
 
 Layout = Literal["single", "separate", "sheet"]
 
 VIEW_TEXT = {
-    "front": "Straight front view, buttons or zipper fully closed and neatly aligned",
-    "back": "Straight back view, seen from behind",
+    "front": "front side up, buttons closed",
+    "back": "back side up",
 }
-
-SAME_AS = {
-    "single": "exactly the same garment as in the reference image",
-    "separate": "exactly the same garment as in the first reference image",
-    "sheet": "exactly the same garment as in the large main photo of the reference sheet",
-}
-
-SHEET_INTRO = (
-    "The input is a reference sheet: the large left panel is the main photo of the "
-    "garment, and the narrow right column holds zoomed-in close-ups of logos that "
-    "already appear on the garment in the main photo. The close-ups are only a guide "
-    "for sharpness and spelling, not extra patches to add.\n\n"
-)
 
 BASE_PROMPT = """\
-{intro}A clean e-commerce catalog photo of a {garment_type}{color_text}, product name \
-"{product_name}", {same_as}. Ghost mannequin style: the garment is filled out with \
-natural volume as if worn by an invisible body, and the only thing in the frame is the \
-garment itself, in flat catalog style.
+{intro}Edit this photo into a clean flat-lay e-commerce product photo of the \
+{garment_type}{color_text}, {view_text}.
 
-{view_text}. The garment is centered, perfectly straight and symmetrical, filling about \
-80 percent of the frame, with the full garment visible including both sleeves and the \
-bottom hem. Copy the construction of the reference precisely: the same boxy relaxed fit, \
-sleeve length, collar lying flat and neat with a plain inner collar and no neck \
-label or size tag, button placket, chest pockets with flaps \
-and buttons, and hem proportions. Fine woven twill fabric with a subtle visible texture, \
-crisp clean stitching, sleeves hanging naturally.
-
-Seamless pure white studio background, soft even diffused lighting, a very soft subtle \
-shadow beneath the garment. Square composition, sharp focus, high detail.
-
-Logo fidelity: every logo, patch, embroidery and print on the main photo stays in the \
-same position, size, shape, colors and spelling. Woven patches keep their raised stitched \
-border and embroidered lettering. Embroidered logos keep their thin, clean thread lines. \
-Copy all lettering letter for letter exactly as shown in the reference. Each logo appears \
-on the garment exactly once, in the same spot as in the main photo, and the garment \
-carries no other patches, badges, labels or tags.
+Keep the garment exactly as it is: the same shape, fabric, stripes and colors, and every \
+existing print and embroidery in the same place, same size and same lettering. Change \
+only the presentation: laid flat, straight and symmetrical, neatly pressed, centered and \
+filling most of the square frame, on a plain pure white background with soft even \
+lighting. Add nothing new to the garment.
 {extra_line}{tail}"""
+
+INTRO = {
+    "single": "",
+    "separate": "",
+    "sheet": (
+        "The left panel is the garment photo to edit; the narrow right column only shows "
+        "zoomed-in views of designs already on that garment.\n\n"
+    ),
+}
 
 TAIL = {
     "single": "",
     "separate": (
-        "Additional reference images, if any, are close-ups of logos that already appear "
-        "on the garment in the first image: use them only to keep those details sharp and "
-        "accurate, never as extra patches.\n"
+        "The other input images are zoomed-in views of designs already on the garment; "
+        "use them only to keep that lettering sharp.\n"
     ),
-    "sheet": (
-        "The result is one single square image showing only the finished garment on the "
-        "white background. The reference sheet layout does not appear in the result: no "
-        "side column, no divider line and no close-up photos.\n"
-    ),
+    "sheet": "The result shows only the single garment, without the right column.\n",
 }
 
 
-def layout_for(provider: str, n_images: int) -> Layout:
-    """Tentukan mode referensi dari penyedia dan jumlah foto."""
+def layout_for(provider: str, n_images: int, hf_sheet: bool = False) -> Layout:
+    """Tentukan mode referensi dari penyedia, jumlah foto, dan HF_USE_SHEET."""
     if n_images <= 1:
         return "single"
-    return "sheet" if provider == "huggingface" else "separate"
+    if provider == "huggingface":
+        return "sheet" if hf_sheet else "single"
+    return "separate"
 
 
 def build_prompt(
     *,
-    product_name: str,
+    product_name: str | None = None,  # sengaja tidak dipakai di prompt (lihat docstring)
     garment_type: str,
     view: str = "front",
     color: str | None = None,
@@ -96,13 +78,11 @@ def build_prompt(
     layout: Layout = "single",
 ) -> str:
     color_text = f" in {color}" if color else ""
-    extra_line = f"Specific details: {extra_notes}\n" if extra_notes else ""
+    extra_line = f"{extra_notes}\n" if extra_notes else ""
     return BASE_PROMPT.format(
-        intro=SHEET_INTRO if layout == "sheet" else "",
+        intro=INTRO[layout],
         garment_type=garment_type,
-        product_name=product_name,
         color_text=color_text,
-        same_as=SAME_AS[layout],
         view_text=VIEW_TEXT[view],
         extra_line=extra_line,
         tail=TAIL[layout],

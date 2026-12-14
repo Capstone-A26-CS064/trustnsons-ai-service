@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import re
 import secrets
 import uuid
@@ -19,6 +20,7 @@ from .config import Settings, get_settings
 from .cloudflare_client import CloudflareImageGenerator
 from .errors import GenerationError
 from .huggingface_client import HuggingFaceImageGenerator
+from .postprocess import normalize_catalog, to_rgb_white
 from .prompts import PROMPT_VERSION, build_prompt, layout_for
 
 MIN_SIDE_PX = 512
@@ -27,6 +29,7 @@ MAX_SIDE_PX = 2048
 ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 app = FastAPI(title="Trust & Sons - AI Service (Mockup)")
+log = logging.getLogger("mockup.api")
 
 _budget_lock = asyncio.Lock()
 _budget: dict = {"day": date.today(), "counts": {}}  # hitungan per penyedia
@@ -56,6 +59,8 @@ def build_generator(provider: str, settings: Settings):
             settings.hf_lora,
             settings.hf_timeout_s,
             max_input_px=settings.hf_max_input_px,
+            guidance_scale=settings.hf_guidance,
+            steps=settings.hf_steps,
         )
     if provider == "cloudflare":
         return CloudflareImageGenerator(
@@ -77,6 +82,7 @@ class MockupResponse(BaseModel):
     provider: str
     model: str
     prompt_version: str
+    seed: int | None = None  # kirim lagi sebagai 'seed' untuk mengulang hasil yang disukai
 
 
 # ---------- helpers ----------
@@ -110,7 +116,7 @@ async def _read_and_validate(f: UploadFile, settings: Settings, min_side: int = 
             422, f"'{f.filename}': resolusi terlalu kecil (minimal {min_side}px pada sisi terpendek)."
         )
     # normalisasi: buang EXIF/metadata, batasi ukuran, hemat token
-    img = img.convert("RGB")
+    img = to_rgb_white(img)  # PNG transparan -> latar putih (bukan hitam)
     img.thumbnail((MAX_SIDE_PX, MAX_SIDE_PX))
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=92)
@@ -190,7 +196,11 @@ async def create_mockup(
     provider: Literal["huggingface", "cloudflare"] | None = Form(
         None, description="Penyedia gambar. Kosong = IMAGE_PROVIDER di .env"
     ),
-    force: bool = Form(False, description="True = abaikan cache dan buat ulang"),
+    force: bool = Form(False, description="True = abaikan cache dan buat ulang (seed acak bila seed kosong)"),
+    seed: int | None = Form(
+        None, ge=0, le=2**31 - 1,
+        description="Seed tetap untuk mengulang hasil (hanya Hugging Face). Kosong = HF_SEED / acak bila force",
+    ),
     settings: Settings = Depends(get_settings),
 ):
     if not 1 <= len(photos) <= 3:
@@ -217,7 +227,10 @@ async def create_mockup(
     for img in images:
         h.update(hashlib.sha256(img).digest())
     h.update(json.dumps(meta_in, sort_keys=True).encode())
-    h.update(f"{chosen}|{model}|{PROMPT_VERSION}".encode())
+    layout = layout_for(chosen, len(images), settings.hf_use_sheet)
+    h.update(f"{chosen}|{model}|{PROMPT_VERSION}|{layout}|{settings.catalog_postprocess}".encode())
+    if seed is not None:
+        h.update(f"|seed={seed}".encode())  # seed eksplisit = hasil berbeda = cache sendiri
     key = h.hexdigest()[:16]
 
     store = _storage(settings)
@@ -238,19 +251,42 @@ async def create_mockup(
         view=view,
         color=meta_in["color"],
         extra_notes=meta_in["notes"],
-        layout=layout_for(chosen, len(images)),
+        layout=layout,
     )
+    # mode "single": close-up tidak dikirim ke model (hanya foto utama)
+    gen_images = images[:1] if layout == "single" else images
     try:
-        out_bytes = await generator.generate(prompt, images)
+        if seed is not None:
+            use_seed = seed
+        elif force or settings.hf_seed < 0:
+            use_seed = None  # acak
+        else:
+            use_seed = settings.hf_seed
+        out_bytes = await generator.generate(prompt, gen_images, seed=use_seed)
     except GenerationError as e:
         await _refund_budget(chosen)
         raise HTTPException(e.status_code, str(e))
+    except Exception as e:  # noqa: BLE001 - jangan jadi "Internal Server Error" kosong
+        log.exception("generate gagal tak terduga (%s)", chosen)
+        await _refund_budget(chosen)
+        raise HTTPException(502, f"Error tak terduga di penyedia '{chosen}': {type(e).__name__}: {str(e)[:200]}")
 
     try:
         out = Image.open(io.BytesIO(out_bytes)).convert("RGB")
     except (UnidentifiedImageError, OSError):
         await _refund_budget(chosen)
         raise HTTPException(502, "Hasil dari model bukan gambar yang valid.")
+    if settings.catalog_postprocess:
+        try:
+            out = await asyncio.to_thread(
+                normalize_catalog,
+                out,
+                settings.catalog_fill_w,
+                settings.catalog_fill_h,
+                settings.catalog_output_px,
+            )
+        except Exception:  # noqa: BLE001 - pascaproses opsional: pakai hasil mentah
+            log.exception("pascaproses katalog gagal, hasil mentah dipakai")
 
     mockup_id = f"{key}-{uuid.uuid4().hex[:6]}"
     out.save(store / f"{mockup_id}.png", "PNG")
@@ -261,6 +297,7 @@ async def create_mockup(
         provider=chosen,
         model=model,
         prompt_version=PROMPT_VERSION,
+        seed=generator.last_seed,
     )
     cache_meta.write_text(json.dumps(result))
     return MockupResponse(**result, cached=False)

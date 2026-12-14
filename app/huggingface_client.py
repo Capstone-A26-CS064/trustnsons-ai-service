@@ -25,8 +25,12 @@ WHITE = (255, 255, 255)
 MAIN_PANEL_RATIO = 0.7  # lebar panel foto utama pada kanvas referensi (sisanya kolom close-up)
 API_NAME = "/edit_image"
 
-# Nilai default UI Space (index.html): seed 0 + acak, guidance 1.0, 4 langkah.
-SPACE_DEFAULTS = {"seed": 0, "randomize_seed": True, "guidance_scale": 1.0, "steps": 4}
+# Default UI Space (index.html): guidance 1.0, 4 langkah. Model ini memakai LoRA "Fast"
+# (distilasi 4 langkah) yang dirancang untuk guidance 1.0: menaikkan guidance > 1 membuat
+# GPU bekerja ~2x (kuota cepat habis) dan warna cenderung terlalu kontras.
+DEFAULT_GUIDANCE = 1.0
+DEFAULT_STEPS = 4
+MAX_SEED = 2**31 - 1
 
 
 def _fit(img: Image.Image, w: int, h: int) -> Image.Image:
@@ -74,18 +78,20 @@ def _square_white(img: Image.Image) -> Image.Image:
     return canvas
 
 
-def _decode_output(result) -> bytes:
+def _decode_output(result) -> tuple[bytes, int | None]:
     """Hasil Space: {"image": "data:image/png;base64,...", "seed": n}. Dibaca defensif."""
     if isinstance(result, (list, tuple)) and result:
         result = result[0]
     if isinstance(result, str) and result.lstrip().startswith("{"):
         result = json.loads(result)
+    seed = None
     if isinstance(result, dict):
+        seed = result.get("seed") if isinstance(result.get("seed"), int) else None
         result = result.get("image")
     if not isinstance(result, str) or not result:
         raise GenerationError("Model tidak mengembalikan gambar. Coba foto/instruksi lain.", 422)
     b64 = result.split(",", 1)[1] if result.startswith("data:") else result
-    return base64.b64decode(b64)
+    return base64.b64decode(b64), seed
 
 
 class _Retryable(Exception):
@@ -121,6 +127,8 @@ class HuggingFaceImageGenerator:
         timeout_s: int = 300,
         retries: int = 1,
         max_input_px: int = 1024,
+        guidance_scale: float = DEFAULT_GUIDANCE,
+        steps: int = DEFAULT_STEPS,
     ):
         if not space:
             raise GenerationError("HF_SPACE belum diatur di server.", 503)
@@ -132,9 +140,18 @@ class HuggingFaceImageGenerator:
         self._timeout = timeout_s
         self._retries = retries
         self._max_px = max_input_px
+        self._guidance = guidance_scale
+        self._steps = steps
+        self.last_seed: int | None = None  # seed yang benar-benar dipakai Space
 
-    def _call(self, ref: bytes, prompt: str) -> bytes:
-        from gradio_client import Client  # impor lambat: hanya dibutuhkan penyedia ini
+    def _call(self, ref: bytes, prompt: str, seed: int | None) -> bytes:
+        try:
+            from gradio_client import Client  # impor lambat: hanya dibutuhkan penyedia ini
+        except ImportError:
+            raise GenerationError(
+                "Paket gradio_client belum terpasang di server. Jalankan: pip install -r requirements.txt",
+                503,
+            )
 
         try:
             client = Client(self._space, token=self._token, verbose=False)
@@ -142,8 +159,11 @@ class HuggingFaceImageGenerator:
                 image_b64="data:image/jpeg;base64," + base64.b64encode(ref).decode(),
                 prompt=prompt,
                 lora_adapter=self._lora,
+                seed=seed if seed is not None else 0,
+                randomize_seed=seed is None,  # None = Space memilih seed acak
+                guidance_scale=self._guidance,
+                steps=self._steps,
                 api_name=API_NAME,
-                **SPACE_DEFAULTS,
             )
             try:
                 result = job.result(timeout=self._timeout)
@@ -155,13 +175,18 @@ class HuggingFaceImageGenerator:
         except Exception as e:  # noqa: BLE001 - dipetakan ke pesan yang ramah
             raise _map_error(e) from e
 
-        out = Image.open(io.BytesIO(_decode_output(result))).convert("RGB")
+        data, used_seed = _decode_output(result)
+        self.last_seed = used_seed if used_seed is not None else seed
+        out = Image.open(io.BytesIO(data)).convert("RGB")
         out = _square_white(out)
         buf = io.BytesIO()
         out.save(buf, "PNG")
         return buf.getvalue()
 
-    async def generate(self, prompt: str, images: list[bytes]) -> bytes:
+    async def generate(self, prompt: str, images: list[bytes], seed: int | None = None) -> bytes:
+        """seed: angka tetap = hasil bisa diulang; None = acak."""
+        if seed is not None and not 0 <= seed <= MAX_SEED:
+            raise GenerationError(f"seed harus 0..{MAX_SEED}.", 422)
         try:
             ref = await asyncio.to_thread(build_reference, images, self._max_px)
         except (UnidentifiedImageError, OSError):
@@ -170,7 +195,7 @@ class HuggingFaceImageGenerator:
         last = "unknown"
         for attempt in range(self._retries + 1):
             try:
-                return await asyncio.to_thread(self._call, ref, prompt)
+                return await asyncio.to_thread(self._call, ref, prompt, seed)
             except GenerationError:
                 raise
             except TimeoutError:
