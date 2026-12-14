@@ -1,9 +1,19 @@
-# Python 3.14: gunakan versi terbaru yang punya wheel 3.14 (Pillow >= 12, pydantic >= 2.12)
+# Layanan API
 fastapi>=0.121
 uvicorn[standard]>=0.38
 python-multipart>=0.0.20
 pydantic>=2.12
+python-dotenv>=1.1
+
+# Mockup (Generative AI)
 pillow>=12.0
 httpx>=0.28
-python-dotenv>=1.1
 gradio_client>=2.0  # memanggil Hugging Face Space (ZeroGPU) (pure-Python)
+
+# Model rekomendasi ukuran
+# WAJIB sama dengan versi saat model diekspor dari notebook (models/*.joblib dibuat dengan 1.7.2).
+# Kalau notebook dijalankan ulang dengan versi lain, ubah angka ini mengikuti versi tersebut.
+scikit-learn==1.7.2
+joblib>=1.4
+numpy>=2.0
+pandas>=2.2

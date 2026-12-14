@@ -1,36 +1,201 @@
-# Trust & Sons AI Service
+# Trust & Sons – AI Service (FastAPI)
 
-Layanan AI untuk capstone Asah 2026 (tim A26-CS064) bersama UMKM **Trust & Sons** (brand fashion, produk limited per batch). Layanan ini dipanggil oleh backend utama dan berisi dua fitur AI.
+Layanan AI terpisah untuk capstone **A26-CS064**. Layanan ini **hanya dipanggil oleh backend Express** (`trustnsons-backend`) dengan token layanan. Frontend dan pengguna tidak pernah memanggilnya langsung.
 
-## Fitur
-| Fitur | Keterangan | Dokumentasi |
+| Fitur | Endpoint | Teknologi |
 |---|---|---|
-| Rekomendasi ukuran (S/M/L/XL) | Input utama lebar dada dan panjang baju dari kemeja yang nyaman dipakai pelanggan; tinggi dan berat badan sebagai data tambahan. Keluaran: satu atau dua ukuran, tingkat keyakinan, atau "ukuran tidak tersedia". | [docs/model-rekomendasi-ukuran.md](docs/model-rekomendasi-ukuran.md) |
-| Pembuat mockup produk (Generative AI) | Khusus admin; menghasilkan mockup produk dari foto produk. | [Diisi Triya] |
+| Rekomendasi ukuran S–XL | `POST /v1/size-recommendation` | Model ML scikit-learn (Logistic Regression) dari data tim Data Science |
+| Mockup foto katalog | `POST /v1/mockups` | Generative AI: Qwen-Image-Edit-2509 (HF Space) / FLUX.2 klein (Cloudflare) |
+| Ringkasan penjualan harian | `POST /v1/sales-summary` | Generative AI: Gemini API (proprietary, free tier teks) |
 
-## Struktur folder
-| Folder / file | Isi |
+Detail pelatihan dan evaluasi model ukuran: [`docs/README_model_rekomendasi_ukuran.md`](docs/README_model_rekomendasi_ukuran.md).
+
+---
+
+## Arsitektur antar-repo
+
+```
+trustnsons-frontend ──(Axios)──► trustnsons-backend (Express)  ──► PostgreSQL (produk, ai_logs)
+                                    │ cek JWT admin (untuk mockup)
+                                    │ header X-API-Key: <token layanan>
+                                    ▼
+                          trustnsons-ai-service (repo ini, URL publik sendiri)
+                            ├─ POST /v1/size-recommendation → models/*.joblib
+                            ├─ POST /v1/mockups             → HF Space / Cloudflare
+                            ├─ POST /v1/sales-summary       → Gemini API
+                            ├─ GET  /v1/providers
+                            ├─ GET  /files/{id}.png          (gambar hasil mockup)
+                            └─ GET  /health                  (tanpa token)
+
+trustnsons-data-science ── dataset_ukuran_tns.csv ──► notebooks/ (repo ini) ──► models/*.joblib
+```
+
+Ketiga repo **tidak saling meng-import kode**. Hubungannya hanya lewat HTTP. Yang dibagi antar-repo hanya dua nilai di `.env`:
+
+| Repo AI (`.env`) | Repo backend (`.env`) | Isi |
+|---|---|---|
+| `ADMIN_SERVICE_TOKEN` | `FASTAPI_AI_API_KEY` | **Nilai sama**, string acak panjang |
+| `PUBLIC_BASE_URL` | `FASTAPI_AI_URL` | URL publik layanan AI |
+
+---
+
+## Keamanan: "hanya bisa dipanggil admin"
+
+1. **Layanan AI** menolak semua permintaan `/v1/*` tanpa token layanan (401). Token diterima lewat `X-API-Key: <token>` atau `Authorization: Bearer <token>`. Hanya backend yang menyimpan token ini.
+2. **Backend Express** menentukan siapa yang boleh memakai fitur:
+   - Mockup: hanya admin yang login (JWT, `verifyAdminToken`).
+   - Rekomendasi ukuran: pembeli di halaman produk, tanpa login, tetapi tetap lewat backend.
+
+Buat token dengan:
+
+```bash
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+---
+
+## Endpoint
+
+Dokumentasi interaktif (Swagger) ada di **`/docs`**. Klik **Authorize** dan isi token di `X-API-Key` atau `HTTPBearer`.
+
+### `POST /v1/size-recommendation`
+
+Dua metode, dipilih otomatis dari field yang diisi:
+
+| Metode | Field | Model |
+|---|---|---|
+| `ukuran_baju` (disarankan advisor) | `lebar_dada_cm` (35–75) + `panjang_baju_cm` (50–90); opsional `tinggi_cm` + `berat_kg` sebagai data tambahan | `garment_model.joblib` (+ `size_model.joblib` sebagai prior) |
+| `ukuran_badan` | `tinggi_cm` (140–210) + `berat_kg` (35–150) | `size_model.joblib` |
+
+`fit_preference`: `slim` / `regular` (default) / `loose`.
+
+```json
+// request
+{"lebar_dada_cm": 55, "panjang_baju_cm": 67, "tinggi_cm": 170, "berat_kg": 65, "fit_preference": "regular"}
+
+// respons
+{
+  "tersedia": true,
+  "mode": "dua_ukuran",
+  "metode": "ukuran_baju",
+  "ukuran_utama": "L",
+  "keyakinan": 0.5758,
+  "ukuran_kedua": "M",
+  "rentang_ukuran": ["M", "L"],
+  "keyakinan_rentang": 0.992,
+  "fit_preference": "regular",
+  "sumber": "garmen+tinggi_berat",
+  "pesan": "Ukuran kemeja berada di antara M dan L.",
+  "size_chart": [
+    {"ukuran": "M", "lebar_dada_cm": 54, "panjang_cm": 66},
+    {"ukuran": "L", "lebar_dada_cm": 56, "panjang_cm": 68}
+  ]
+}
+```
+
+- `mode`: `satu_ukuran` (model yakin), `dua_ukuran` (ragu, tampilkan `rentang_ukuran`), `tidak_tersedia` (perkiraan di atas XL, `tersedia: false`).
+- Logika di `app/size_recommender.py` adalah salinan fungsi `recommend_size` dari kedua notebook. Hasilnya sudah dicocokkan dengan contoh di notebook (mis. 170 cm / 65 kg → XL 0,4393, rentang L–XL 0,8386).
+
+### `POST /v1/mockups` (multipart/form-data)
+
+Field: `photos` (1–3 file), `product_name` (wajib), `garment_type`, `color`, `view` (`front`/`back`), `extra_notes`, `provider` (`huggingface`/`cloudflare`), `force`, `seed`.
+Respons: `id`, `status: "pending_review"`, `image_url`, `cached`, `provider`, `model`, `prompt_version`, `seed`.
+Bisa memakan waktu **sampai ±5 menit** (antre GPU gratis).
+
+### `POST /v1/sales-summary`
+
+Backend mengirim transaksi hari itu (diambil dari tabel `orders` + `order_items`). Semua angka (omzet, jumlah order, produk terlaris, jam ramai, perubahan dibanding kemarin) **dihitung di Python**. Gemini hanya menulis narasinya dengan prompt terstruktur (aturan + contoh few-shot). Kalau Gemini gagal (kuota, timeout, key salah), respons tetap 200 dengan ringkasan template, `ai_generated: false`, dan alasannya di `note`.
+
+```json
+// request
+{"date": "2026-12-14", "transactions": [
+  {"order_id": "TNS-001", "time": "10:15", "product": "TNS Heritage", "variant": "L / Hitam", "qty": 2, "unit_price": 185000, "channel": "Website"}
+], "previous_day": {"revenue": 370000, "orders": 1}}
+```
+
+Respons: `headline`, `summary`, `highlights`, `recommendations`, `stats`, `ai_generated`, `model`, `note`.
+Butuh `GEMINI_API_KEY` (gratis dari Google AI Studio) di `.env`.
+
+### Error
+
+Semua error berbentuk `{"detail": "pesan dalam Bahasa Indonesia"}`. Khusus 422, ada tambahan `errors` (rincian per field).
+
+| Kode | Arti |
 |---|---|
-| `app/` | Kode layanan FastAPI |
-| `notebooks/` | Notebook pelatihan model ukuran (`pipeline_ukuran_garmen.ipynb`, `pipeline_rekomendasi_ukuran.ipynb`) |
-| `models/` | Artefak model (`garment_model.joblib`, `garment_meta.joblib`, `size_model.joblib`, `size_meta.joblib`, `size_preprocessor.joblib`) |
-| `data/` | Dataset ukuran (`dataset_ukuran_tns.csv`) dan data referensi size chart merek lain (`ukuran_garmen_referensi.csv`) |
-| `docs/` | Dokumentasi model |
-| `.env.example` | Contoh variabel lingkungan (jangan commit `.env` atau API key) |
-| `smoke_test.py` | Uji cepat layanan |
+| 401 | Token layanan salah / tidak dikirim |
+| 413 / 415 | Foto terlalu besar / bukan JPG-PNG-WEBP |
+| 422 | Input tidak valid (di luar rentang, pasangan field tidak lengkap, dll.) |
+| 429 | Batas harian aplikasi atau kuota GPU gratis habis |
+| 502 / 503 / 504 | Penyedia gambar bermasalah / model ukuran gagal dimuat / terlalu lama |
 
-## Sumber data
-- Dataset publik Kaggle `tourist55/clothessizeprediction`, dibersihkan oleh anggota tim Data Science (Putu).
-- Size chart Fortis Waffle Shirt (Trust & Sons).
-- Size chart ukuran pakaian dari 8 sumber publik (tautan di `data/ukuran_garmen_referensi.csv`).
+---
 
-Detail sumber, metode, hasil, dan keterbatasan ada di [docs/model-rekomendasi-ukuran.md](docs/model-rekomendasi-ukuran.md).
+## Menjalankan lokal
 
-## Library
-Python, FastAPI, scikit-learn, pandas, numpy, scipy, joblib. Versi dikunci di `requirements.txt` [(scikit-learn 1.7.2 saat model diekspor)].
+Butuh Python 3.14 (sesuai `.python-version`).
 
-## Menjalankan layanan
-[Diisi Triya: instalasi dependensi, pengaturan `.env`, perintah menjalankan server, dan daftar endpoint beserta contoh permintaan.]
+Windows (PowerShell):
 
-## Tim
-Muhammad Rafli Pernanda dan Triya Khairun Nisa (Next-Gen AI Engineer), Muhammad Rasyid dan Putu Adelio Krisna Putra Nada (Data Science), Dilla Maharani dan Widya Ayu Anggraini (AI Full-Stack).
+```powershell
+py -3.14 -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+copy .env.example .env      # isi ADMIN_SERVICE_TOKEN, HF_TOKEN, GEMINI_API_KEY, dll.
+uvicorn app.main:app --reload --port 8000
+```
+
+macOS / Linux:
+
+```bash
+python3.14 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn app.main:app --reload --port 8000
+```
+
+Lalu buka `http://localhost:8000/health`. `size_model.loaded` harus `true`.
+
+> **scikit-learn dikunci di 1.7.2**, versi yang dipakai saat model diekspor. Versi lain memunculkan `InconsistentVersionWarning` dan hasilnya berisiko berbeda. Kalau notebook dijalankan ulang dengan versi lain, ubah angka di `requirements.txt`. Versi ini tersedia untuk Python 3.14 (Windows, Linux, macOS). Versi Python proyek dikunci di `.python-version`.
+
+Uji backend + AI bersamaan secara lokal: jalankan layanan ini di port 8000, lalu di `.env` backend isi `FASTAPI_AI_URL=http://127.0.0.1:8000` dan `FASTAPI_AI_API_KEY=<token yang sama>`.
+
+---
+
+## Deploy (contoh: Render, free tier)
+
+1. Push repo ini ke GitHub (pastikan `models/*.joblib` ikut ter-commit dan `.env` **tidak**).
+2. Render → **New → Web Service** → pilih repo `trustnsons-ai-service` → Runtime **Python 3**. Render membaca versi Python dari file `.python-version` (3.14).
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+3. Isi **Environment Variables** dari `.env.example`, minimal:
+   - `ADMIN_SERVICE_TOKEN`
+   - `HF_TOKEN` (dan/atau `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`)
+   - `GEMINI_API_KEY`
+   - `PUBLIC_BASE_URL`: URL dari Render, mis. `https://trustnsons-ai.onrender.com`
+4. Setelah deploy, buka `https://<url>/health`.
+5. Di layanan backend, isi `FASTAPI_AI_URL=https://<url>` dan `FASTAPI_AI_API_KEY=<token yang sama>`, lalu redeploy backend.
+
+Catatan hosting gratis:
+- Server **tidur** saat tidak dipakai, sehingga permintaan pertama bisa lambat. Karena itu timeout backend untuk rekomendasi ukuran 60 detik.
+- Disk **sementara**: gambar mockup di `storage/` hilang saat restart. Backend menyalin gambar yang disetujui ke database lewat `POST /api/v1/ai/mockups/:id/apply`.
+
+---
+
+## Struktur
+
+```
+app/
+├── main.py               # endpoint, autentikasi token layanan, validasi, error handler
+├── size_recommender.py   # rekomendasi ukuran (salinan logika notebook) + pemuatan model
+├── config.py             # konfigurasi dari .env
+├── huggingface_client.py # mockup via HF Space
+├── cloudflare_client.py  # mockup via Cloudflare Workers AI
+├── prompts.py            # prompt mockup
+├── postprocess.py        # pascaproses foto katalog
+models/                   # size_model, garment_model (+ meta, preprocessor) .joblib
+notebooks/                # pelatihan & evaluasi model ukuran
+data/                     # dataset_ukuran_tns.csv (dari repo data science), referensi ukuran garmen
+docs/                     # dokumentasi model ukuran
+.python-version, requirements.txt, .env.example, smoke_test.py
+```
