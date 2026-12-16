@@ -29,14 +29,23 @@ volume = modal.Volume.from_name("trustnsons-storage", create_if_missing=True)
 
 app = modal.App("trustnsons-ai", image=image)
 
+# URL publik layanan 
+PUBLIC_URL = "https://yakhansa--trustnsons-ai.us-east.modal.run"
+runtime_overrides = modal.Secret.from_dict(
+    {
+        "PUBLIC_BASE_URL": PUBLIC_URL,
+        "STORAGE_DIR": "/data/storage",  
+    }
+)
+
 
 @app.function(
-    secrets=[modal.Secret.from_name("trustnsons-ai")],
+    secrets=[modal.Secret.from_name("trustnsons-ai"), runtime_overrides],
     volumes={"/data": volume},
     cpu=0.5,
     memory=1024,
     timeout=600,
-    scaledown_window=120,     # container mati 2 menit setelah request terakhir (hemat kredit)
+    scaledown_window=120,    
     max_containers=1,
 )
 @modal.concurrent(max_inputs=20)

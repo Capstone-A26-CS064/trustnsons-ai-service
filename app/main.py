@@ -368,13 +368,14 @@ async def create_mockup(
     layout = layout_for(chosen, len(images), settings.hf_use_sheet)
     h.update(f"{chosen}|{model}|{PROMPT_VERSION}|{layout}|{settings.catalog_postprocess}".encode())
     if seed is not None:
-        h.update(f"|seed={seed}".encode())  # seed eksplisit = hasil berbeda = cache sendiri
+        h.update(f"|seed={seed}".encode()) 
     key = h.hexdigest()[:16]
 
     store = _storage(settings)
     cache_meta = store / f"{key}.json"
     if cache_meta.exists() and not force:
         m = json.loads(cache_meta.read_text())
+        m["image_url"] = f"{settings.public_base_url}/files/{m['id']}.png"  
         return MockupResponse(**m, cached=True)
 
     try:
