@@ -25,6 +25,7 @@ from .cloudflare_client import CloudflareImageGenerator
 from .errors import GenerationError
 from .gemini_client import GeminiTextClient
 from .huggingface_client import HuggingFaceImageGenerator
+from .cutout import CutoutError, normalize_transparent, preload as preload_cutout
 from .postprocess import normalize_catalog, to_rgb_white
 from .prompts import PROMPT_VERSION, build_prompt, layout_for
 from .sales import (
@@ -55,6 +56,11 @@ async def lifespan(_: FastAPI):
     status = size_recommender.model_status()
     if not status["loaded"]:
         log.error("model ukuran belum siap: %s", status.get("error"))
+    if get_settings().catalog_transparent:
+        try:  # muat model penghapus latar sekarang, bukan saat mockup pertama
+            await asyncio.to_thread(preload_cutout)
+        except Exception:  # noqa: BLE001 - mockup tetap jalan (latar putih) bila gagal
+            log.exception("model penghapus latar gagal dimuat")
     yield
 
 
@@ -147,6 +153,7 @@ class MockupResponse(BaseModel):
     model: str
     prompt_version: str
     seed: int | None = None  # kirim lagi sebagai 'seed' untuk mengulang hasil yang disukai
+    transparent: bool = False  # true = PNG dengan latar transparan (alpha); false = latar putih
 
 
 # ---------- helpers ----------
@@ -366,7 +373,7 @@ async def create_mockup(
         h.update(hashlib.sha256(img).digest())
     h.update(json.dumps(meta_in, sort_keys=True).encode())
     layout = layout_for(chosen, len(images), settings.hf_use_sheet)
-    h.update(f"{chosen}|{model}|{PROMPT_VERSION}|{layout}|{settings.catalog_postprocess}".encode())
+    h.update(f"{chosen}|{model}|{PROMPT_VERSION}|{layout}|{settings.catalog_postprocess}|{settings.catalog_transparent}".encode())
     if seed is not None:
         h.update(f"|seed={seed}".encode())  # seed eksplisit = hasil berbeda = cache sendiri
     key = h.hexdigest()[:16]
@@ -414,7 +421,20 @@ async def create_mockup(
     except (UnidentifiedImageError, OSError):
         await _refund_budget(chosen)
         raise HTTPException(502, "Hasil dari model bukan gambar yang valid.")
-    if settings.catalog_postprocess:
+    transparent = False
+    if settings.catalog_transparent:
+        try:
+            out = await asyncio.to_thread(
+                normalize_transparent,
+                out,
+                settings.catalog_fill_w,
+                settings.catalog_fill_h,
+                settings.catalog_output_px,
+            )
+            transparent = True
+        except Exception as e:  # noqa: BLE001 - jangan gagalkan mockup; turun ke latar putih
+            log.exception("pemotongan latar gagal (%s), memakai latar putih", type(e).__name__)
+    if not transparent and settings.catalog_postprocess:
         try:
             out = await asyncio.to_thread(
                 normalize_catalog,
@@ -436,6 +456,7 @@ async def create_mockup(
         model=model,
         prompt_version=PROMPT_VERSION,
         seed=generator.last_seed,
+        transparent=transparent,
     )
     cache_meta.write_text(json.dumps(result))
     return MockupResponse(**result, cached=False)

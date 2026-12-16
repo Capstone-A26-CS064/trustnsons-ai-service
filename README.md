@@ -99,7 +99,9 @@ Dua metode, dipilih otomatis dari field yang diisi:
 ### `POST /v1/mockups` (multipart/form-data)
 
 Field: `photos` (1–3 file), `product_name` (wajib), `garment_type`, `color`, `view` (`front`/`back`), `extra_notes`, `provider` (`huggingface`/`cloudflare`), `force`, `seed`.
-Respons: `id`, `status: "pending_review"`, `image_url`, `cached`, `provider`, `model`, `prompt_version`, `seed`.
+Respons: `id`, `status: "pending_review"`, `image_url`, `cached`, `provider`, `model`, `prompt_version`, `seed`, `transparent`.
+
+**Hasil berupa PNG transparan (RGBA).** Model gambar membuat produk di latar putih, lalu `app/cutout.py` menghapus latar dengan rembg (`isnet-general-use`), mengisi lubang siluet, membuang sisa halo putih, dan memusatkan produk di kanvas 1024×1024 tanpa bayangan. `transparent: true` menandakan hasil transparan. Bila pemotongan gagal, layanan turun ke latar putih (`transparent: false`) dan mencatat error di log. Matikan dengan `CATALOG_TRANSPARENT=false`.
 Bisa memakan waktu **sampai ±5 menit** (antre GPU gratis).
 
 ### `POST /v1/sales-summary`
@@ -162,23 +164,35 @@ Uji backend + AI bersamaan secara lokal: jalankan layanan ini di port 8000, lalu
 
 ---
 
-## Deploy (contoh: Render, free tier)
+## Deploy (Modal, tanpa Docker)
 
-1. Push repo ini ke GitHub (pastikan `models/*.joblib` ikut ter-commit dan `.env` **tidak**).
-2. Render → **New → Web Service** → pilih repo `trustnsons-ai-service` → Runtime **Python 3**. Render membaca versi Python dari file `.python-version` (3.14).
-   - **Build Command:** `pip install -r requirements.txt`
-   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-3. Isi **Environment Variables** dari `.env.example`, minimal:
-   - `ADMIN_SERVICE_TOKEN`
-   - `HF_TOKEN` (dan/atau `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`)
-   - `GEMINI_API_KEY`
-   - `PUBLIC_BASE_URL`: URL dari Render, mis. `https://trustnsons-ai.onrender.com`
-4. Setelah deploy, buka `https://<url>/health`.
-5. Di layanan backend, isi `FASTAPI_AI_URL=https://<url>` dan `FASTAPI_AI_API_KEY=<token yang sama>`, lalu redeploy backend.
+Layanan ini berjalan di [Modal](https://modal.com) lewat `modal_app.py`.
 
-Catatan hosting gratis:
-- Server **tidur** saat tidak dipakai, sehingga permintaan pertama bisa lambat. Karena itu timeout backend untuk rekomendasi ukuran 60 detik.
-- Disk **sementara**: gambar mockup di `storage/` hilang saat restart. Backend menyalin gambar yang disetujui ke database lewat `POST /api/v1/ai/mockups/:id/apply`.
+1. `pip install modal` lalu `modal setup` (login sekali).
+2. Di dashboard Modal buat **Secret** bernama `trustnsons-ai` (Secrets → Create → Custom) berisi isi `.env`:
+   `ADMIN_SERVICE_TOKEN`, `HF_TOKEN`, `GEMINI_API_KEY`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PUBLIC_BASE_URL`, dll.
+3. `modal deploy modal_app.py`. URL hasil deploy berbentuk `https://<workspace>--trustnsons-ai.<region>.modal.run`.
+4. Isi `PUBLIC_BASE_URL` di Secret dengan URL itu (tanpa `/` di akhir), lalu deploy ulang.
+5. Uji `https://<url>/health` dan `https://<url>/docs`.
+6. Di backend isi `FASTAPI_AI_URL=https://<url>` dan `FASTAPI_AI_API_KEY=<token yang sama>`.
+
+Catatan:
+- Container **tidur** saat tidak dipakai (`scaledown_window`), jadi request pertama bisa lambat (cold start).
+- Foto mockup disimpan di **Modal Volume** `trustnsons-storage` (`/data/storage`), sehingga tetap ada setelah container mati. Gambar yang disetujui admin tetap disalin backend ke database lewat `POST /api/v1/ai/mockups/:id/apply`.
+- Container memakai memori 3 GB karena rembg (onnxruntime) memakai sekitar 1,3 GB saat memotong latar. Model penghapus latar diunduh saat build image, bukan saat cold start.
+- Batas harian penyedia gambar dihitung di memori dan di-reset saat container restart. Perlakukan sebagai pengaman, bukan angka resmi.
+- `max_containers=1` supaya hitungan batas harian dan file tidak tercecer di beberapa container.
+- Pantau kredit di menu **Usage** Modal.
+
+---
+
+## Pengujian
+
+```bash
+pip install -r requirements.txt
+pytest tests/test_mockup_transparent.py   # uji hasil mockup transparan (generator tiruan, tanpa kuota)
+python smoke_test.py foto_produk.png "TNS Heritage"   # uji nyata mockup (memakai kuota)
+```
 
 ---
 
@@ -188,14 +202,19 @@ Catatan hosting gratis:
 app/
 ├── main.py               # endpoint, autentikasi token layanan, validasi, error handler
 ├── size_recommender.py   # rekomendasi ukuran (salinan logika notebook) + pemuatan model
+├── sales.py              # hitung statistik penjualan + susun prompt ringkasan
+├── gemini_client.py      # panggil Gemini API untuk narasi ringkasan
 ├── config.py             # konfigurasi dari .env
+├── errors.py             # kelas error layanan
 ├── huggingface_client.py # mockup via HF Space
 ├── cloudflare_client.py  # mockup via Cloudflare Workers AI
 ├── prompts.py            # prompt mockup
-├── postprocess.py        # pascaproses foto katalog
+├── cutout.py             # hapus latar (rembg) -> PNG transparan
+├── postprocess.py        # pascaproses latar putih (cadangan)
 models/                   # size_model, garment_model (+ meta, preprocessor) .joblib
 notebooks/                # pelatihan & evaluasi model ukuran
 data/                     # dataset_ukuran_tns.csv (dari repo data science), referensi ukuran garmen
 docs/                     # dokumentasi model ukuran
+modal_app.py             # konfigurasi deploy Modal
 .python-version, requirements.txt, .env.example, smoke_test.py
 ```
