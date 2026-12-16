@@ -2,9 +2,9 @@
 
 Format permintaan mengikuti dokumentasi structured output Gemini:
   POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent
-  header x-goog-api-key, generationConfig.responseFormat.text = {mimeType, schema}
-Bila server menolak field responseFormat (400), dicoba sekali lagi tanpa skema; prompt
-sudah meminta JSON dan jawabannya diurai secara defensif.
+  header x-goog-api-key, generationConfig.responseMimeType + responseJsonSchema
+Bila server menolak skema (400), dicoba lagi hanya dengan responseMimeType, lalu tanpa
+keduanya; prompt sudah meminta JSON dan jawabannya diurai secara defensif.
 """
 import asyncio
 import logging
@@ -56,13 +56,24 @@ class GeminiTextClient:
 
     async def generate_json(self, prompt: str, schema: dict | None = None) -> str:
         """Kirim prompt, kembalikan teks jawaban (diharapkan JSON)."""
-        gen_cfg: dict = {"temperature": 0.4}
+        base_cfg: dict = {"temperature": 0.4}
+        # tangga cadangan: skema penuh -> hanya mime JSON -> polos. Turun satu anak tangga tiap 400.
+        ladder: list[dict] = [{}]
         if schema:
-            gen_cfg["responseFormat"] = {"text": {"mimeType": "application/json", "schema": schema}}
-        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
+            ladder = [
+                {"responseMimeType": "application/json", "responseJsonSchema": schema},
+                {"responseMimeType": "application/json"},
+                {},
+            ]
+        level = 0
 
         last = "unknown"
-        for attempt in range(self._retries + 1):
+        attempt = 0
+        while attempt <= self._retries:
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {**base_cfg, **ladder[level]},
+            }
             try:
                 async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as c:
                     resp = await c.post(self._url, headers=self._headers, json=payload)
@@ -74,10 +85,10 @@ class GeminiTextClient:
                 code = resp.status_code
                 if code == 200:
                     return self._extract_text(resp.json())
-                if code == 400 and "responseFormat" in gen_cfg:
-                    log.warning("Gemini menolak responseFormat, coba tanpa skema: %s", self._error_text(resp))
-                    gen_cfg.pop("responseFormat")
-                    continue
+                if code == 400 and level < len(ladder) - 1:
+                    log.warning("Gemini menolak format keluaran (level %s), turun satu level: %s", level, self._error_text(resp))
+                    level += 1
+                    continue  # tidak menghabiskan jatah percobaan ulang
                 if code == 429:
                     raise GenerationError(
                         "Kuota gratis Gemini API sedang habis atau terlalu banyak permintaan. Coba lagi nanti.", 429
@@ -92,4 +103,5 @@ class GeminiTextClient:
             log.warning("gemini gagal (percobaan %s): %s", attempt + 1, last)
             if attempt < self._retries:
                 await asyncio.sleep(2 ** attempt)
+            attempt += 1
         raise GenerationError("Layanan Gemini sedang sibuk. Coba lagi nanti.", 503)

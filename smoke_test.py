@@ -9,6 +9,7 @@ import argparse, asyncio, io
 from PIL import Image
 from app.config import get_settings
 from app.main import build_generator
+from app.cutout import normalize_transparent
 from app.postprocess import normalize_catalog, to_rgb_white
 from app.prompts import build_prompt, layout_for
 
@@ -37,7 +38,10 @@ async def main():
     seed = a.seed if a.seed is not None else (None if s.hf_seed < 0 else s.hf_seed)
     gen = build_generator(provider, s)
     out = Image.open(io.BytesIO(await gen.generate(prompt, images, seed=seed)))
-    if s.catalog_postprocess:
+    out = out.convert("RGB")
+    if s.catalog_transparent:
+        out = normalize_transparent(out, s.catalog_fill_w, s.catalog_fill_h, s.catalog_output_px)
+    elif s.catalog_postprocess:
         out = normalize_catalog(out, s.catalog_fill_w, s.catalog_fill_h, s.catalog_output_px)
     fn = f"smoke_out_{provider}.png"
     out.save(fn, "PNG")

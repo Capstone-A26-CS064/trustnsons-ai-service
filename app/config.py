@@ -39,6 +39,8 @@ class Settings:
     catalog_fill_w: float = float(os.getenv("CATALOG_FILL_W", "0.94"))  # lebar baju / lebar frame
     catalog_fill_h: float = float(os.getenv("CATALOG_FILL_H", "0.90"))  # tinggi maksimal
     catalog_output_px: int = _int("CATALOG_OUTPUT_PX", 1024)
+    # true = hasil PNG TRANSPARAN (latar dihapus dengan rembg). false = latar putih seperti sebelumnya.
+    catalog_transparent: bool = os.getenv("CATALOG_TRANSPARENT", "true").strip().lower() in ("1", "true", "yes")
 
     # Cloudflare Workers AI
     cf_account_id: str = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")

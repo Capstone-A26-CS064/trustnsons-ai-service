@@ -9,6 +9,8 @@ python-dotenv>=1.1
 pillow>=12.0
 httpx>=0.28
 gradio_client>=2.0  # memanggil Hugging Face Space (ZeroGPU) (pure-Python)
+rembg[cpu]>=2.0.60  # hapus latar -> PNG transparan (model isnet-general-use, ~180 MB, diunduh sekali)
+scipy>=1.13
 
 # Model rekomendasi ukuran
 # WAJIB sama dengan versi saat model diekspor dari notebook (models/*.joblib dibuat dengan 1.7.2).
@@ -17,3 +19,6 @@ scikit-learn==1.7.2
 joblib>=1.4
 numpy>=2.0
 pandas>=2.2
+
+# Pengujian (dev)
+pytest>=8.0
