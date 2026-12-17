@@ -5,8 +5,8 @@ Layanan AI terpisah untuk capstone **A26-CS064**. Layanan ini **hanya dipanggil 
 | Fitur | Endpoint | Teknologi |
 |---|---|---|
 | Rekomendasi ukuran S–XL | `POST /v1/size-recommendation` | Model ML scikit-learn (Logistic Regression) dari data tim Data Science |
-| Mockup foto katalog | `POST /v1/mockups` | Generative AI: Qwen-Image-Edit-2509 (HF Space) / FLUX.2 klein (Cloudflare) |
-| Ringkasan penjualan harian | `POST /v1/sales-summary` | Generative AI: Gemini API (proprietary, free tier teks) |
+| Mockup foto katalog | `POST /v1/mockups` | Generative AI: Qwen-Image-Edit-2509 (HF Space) / flux-2-klein-4b (Cloudflare) |
+| Ringkasan penjualan harian | `POST /v1/sales-summary` | Generative AI: Gemini API - gemini-3.5-flash-lite (proprietary, free tier teks) |
 
 Detail pelatihan dan evaluasi model ukuran: [`docs/model-rekomendasi-ukuran.md`](docs/model-rekomendasi-ukuran.md).
 
