@@ -8,7 +8,7 @@ Layanan AI terpisah untuk capstone **A26-CS064**. Layanan ini **hanya dipanggil 
 | Mockup foto katalog | `POST /v1/mockups` | Generative AI: Qwen-Image-Edit-2509 (HF Space) / FLUX.2 klein (Cloudflare) |
 | Ringkasan penjualan harian | `POST /v1/sales-summary` | Generative AI: Gemini API (proprietary, free tier teks) |
 
-Detail pelatihan dan evaluasi model ukuran: [`docs/README_model_rekomendasi_ukuran.md`](docs/README_model_rekomendasi_ukuran.md).
+Detail pelatihan dan evaluasi model ukuran: [`docs/model-rekomendasi-ukuran.md`](docs/model-rekomendasi-ukuran.md).
 
 ---
 
