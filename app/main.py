@@ -264,9 +264,19 @@ class SizeRecommendationResponse(BaseModel):
 
 # ---------- routes ----------
 @app.get("/health")
-def health():
+def health(settings: Settings = Depends(get_settings)):
     """Tanpa token. Dipakai backend/hosting untuk cek server hidup dan model siap."""
-    return {"status": "ok", "size_model": size_recommender.model_status()}
+    store = Path(settings.storage_dir) / "mockups"
+    try:
+        n_png = sum(1 for _ in store.glob("*.png")) if store.exists() else 0
+    except OSError:
+        n_png = -1
+    return {
+        "status": "ok",
+        "size_model": size_recommender.model_status(),
+        # untuk memeriksa penyimpanan mockup (bukan rahasia)
+        "storage": {"dir": str(store), "exists": store.exists(), "png_files": n_png},
+    }
 
 
 @app.post(

@@ -46,6 +46,19 @@ app = modal.App("trustnsons-ai", image=image)
 @modal.concurrent(max_inputs=20)
 @modal.asgi_app(label="trustnsons-ai")
 def fastapi_app():
+    import threading
+    import time
+
     from app.main import app as web_app
 
+    def _commit_loop():
+        # simpan isi Volume ke penyimpanan permanen tiap 15 detik (file mockup tidak hilang saat container mati)
+        while True:
+            time.sleep(15)
+            try:
+                volume.commit()
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.Thread(target=_commit_loop, daemon=True).start()
     return web_app
