@@ -168,6 +168,13 @@ Lalu buka `http://localhost:8000/health`. `size_model.loaded` harus `true`.
 
 Uji backend + AI bersamaan secara lokal: jalankan layanan ini di port 8000, lalu di `.env` backend isi `FASTAPI_AI_URL=http://127.0.0.1:8000` dan `FASTAPI_AI_API_KEY=<token yang sama>`.
 
+### Tautan Model ML
+
+Keempat artefak model (`.joblib`) sudah tersedia langsung di folder `models/` repositori ini dan juga dicadangkan di Google Drive untuk kebutuhan pengumpulan:
+
+- **Folder Google Drive Model ML:** https://drive.google.com/drive/folders/1irenxwJEmiOsVljrKgg7Z47KKKMo8BVu?usp=sharing
+- **Isi file:** `garment_model.joblib`, `garment_meta.joblib`, `size_model.joblib`, `size_meta.joblib` (diekspor dengan `scikit-learn 1.7.2`).
+- **Cara pakai:** Unduh keempat file tersebut lalu letakkan di folder `models/` pada root repositori sebelum menjalankan server FastAPI.
 ---
 
 ## Deploy (Modal, tanpa Docker)
